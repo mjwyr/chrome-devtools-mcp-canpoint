@@ -1,4 +1,4 @@
-# chrome-devtools-mcp-canpoint
+# chrome-devtools-mcp-wrapper
 
 Session-local Chrome launcher for Chrome DevTools MCP workflows.
 
@@ -20,13 +20,13 @@ be passed as normal argument lists.
 Run it directly with `uvx`:
 
 ```powershell
-uvx chrome-devtools-mcp-canpoint -- <downstream-mcp-command>
+uvx chrome-devtools-mcp-wrapper -- <downstream-mcp-command>
 ```
 
 Example:
 
 ```powershell
-uvx chrome-devtools-mcp-canpoint -- npx -y chrome-devtools-mcp@latest --browser-url={browser_url}
+uvx chrome-devtools-mcp-wrapper -- npx -y chrome-devtools-mcp@latest --browser-url={browser_url}
 ```
 
 By default, Chrome starts in lazy mode and uses quiet window startup once a
@@ -38,20 +38,20 @@ Chrome or the OS will never focus the window.
 Preserve the old startup-time launch behavior with:
 
 ```powershell
-uvx chrome-devtools-mcp-canpoint --launch-mode eager -- <downstream-mcp-command>
+uvx chrome-devtools-mcp-wrapper --launch-mode eager -- <downstream-mcp-command>
 ```
 
 Force a fully headless browser with either option:
 
 ```powershell
-uvx chrome-devtools-mcp-canpoint --window-mode headless -- <downstream-mcp-command>
-uvx chrome-devtools-mcp-canpoint --headless -- <downstream-mcp-command>
+uvx chrome-devtools-mcp-wrapper --window-mode headless -- <downstream-mcp-command>
+uvx chrome-devtools-mcp-wrapper --headless -- <downstream-mcp-command>
 ```
 
 If Chrome is not installed in the default Windows location, pass it explicitly:
 
 ```powershell
-uvx chrome-devtools-mcp-canpoint --chrome-path "D:\Apps\Chrome\chrome.exe" -- npx -y chrome-devtools-mcp@latest --browser-url={browser_url}
+uvx chrome-devtools-mcp-wrapper --chrome-path "D:\Apps\Chrome\chrome.exe" -- npx -y chrome-devtools-mcp@latest --browser-url={browser_url}
 ```
 
 ## Codex MCP Config
@@ -62,7 +62,7 @@ After publishing to PyPI, configure Codex like this:
 [mcp_servers.chrome-devtools]
 command = "uvx"
 args = [
-  "chrome-devtools-mcp-canpoint",
+  "chrome-devtools-mcp-wrapper",
   "--",
   "npx",
   "-y",
@@ -85,7 +85,7 @@ Claude Code stores global MCP server entries in `~/.claude.json` under
       "type": "stdio",
       "command": "uvx",
       "args": [
-        "chrome-devtools-mcp-canpoint",
+        "chrome-devtools-mcp-wrapper",
         "--",
         "npx",
         "-y",
@@ -102,7 +102,7 @@ Add it from PowerShell to avoid Git Bash/MSYS path conversion changing `/c`-styl
 arguments:
 
 ```powershell
-claude mcp add chrome-devtools -- uvx chrome-devtools-mcp-canpoint -- npx -y chrome-devtools-mcp@latest --browser-url={browser_url}
+claude mcp add chrome-devtools -- uvx chrome-devtools-mcp-wrapper -- npx -y chrome-devtools-mcp@latest --browser-url={browser_url}
 ```
 
 For older wrapper versions that do not resolve Windows command shims, use the
@@ -110,7 +110,7 @@ temporary workaround below. It should not be needed after this package version i
 installed:
 
 ```powershell
-claude mcp add chrome-devtools -- uvx chrome-devtools-mcp-canpoint -- cmd /c npx -y chrome-devtools-mcp@latest --browser-url={browser_url}
+claude mcp add chrome-devtools -- uvx chrome-devtools-mcp-wrapper -- cmd /c npx -y chrome-devtools-mcp@latest --browser-url={browser_url}
 ```
 
 ## Session Profile Directory
@@ -124,7 +124,7 @@ By default, generated Chrome profiles are created under:
 Override the parent directory with `--session-root`:
 
 ```powershell
-uvx chrome-devtools-mcp-canpoint --session-root .\.chrome-mcp-sessions -- npx -y chrome-devtools-mcp@latest --browser-url={browser_url}
+uvx chrome-devtools-mcp-wrapper --session-root .\.chrome-mcp-sessions -- npx -y chrome-devtools-mcp@latest --browser-url={browser_url}
 ```
 
 Use `--user-data-dir` only when you want an exact profile directory instead of a
@@ -141,7 +141,7 @@ Use `inherit` when you explicitly want the MCP-controlled Chrome to use an
 existing local Chrome user data directory directly:
 
 ```powershell
-uvx chrome-devtools-mcp-canpoint --profile-mode inherit -- npx -y chrome-devtools-mcp@latest --browser-url={browser_url}
+uvx chrome-devtools-mcp-wrapper --profile-mode inherit -- npx -y chrome-devtools-mcp@latest --browser-url={browser_url}
 ```
 
 By default, the source user data directory is detected from the local platform:
@@ -153,14 +153,14 @@ By default, the source user data directory is detected from the local platform:
 Override detection or select a non-default profile with:
 
 ```powershell
-uvx chrome-devtools-mcp-canpoint --profile-mode inherit --source-user-data-dir "C:\Users\me\AppData\Local\Google\Chrome\User Data" --source-profile "Profile 1" -- npx -y chrome-devtools-mcp@latest --browser-url={browser_url}
+uvx chrome-devtools-mcp-wrapper --profile-mode inherit --source-user-data-dir "C:\Users\me\AppData\Local\Google\Chrome\User Data" --source-profile "Profile 1" -- npx -y chrome-devtools-mcp@latest --browser-url={browser_url}
 ```
 
 Use `copy` when you want a generated session profile prefilled from an existing
 Chrome profile:
 
 ```powershell
-uvx chrome-devtools-mcp-canpoint --profile-mode copy --source-profile "Default" -- npx -y chrome-devtools-mcp@latest --browser-url={browser_url}
+uvx chrome-devtools-mcp-wrapper --profile-mode copy --source-profile "Default" -- npx -y chrome-devtools-mcp@latest --browser-url={browser_url}
 ```
 
 Safe copy mode includes regular profile files such as bookmarks and preferences,
@@ -168,7 +168,7 @@ but excludes caches, lock files, cookies, sessions, web data, and saved-login
 databases. To copy those sensitive databases too, opt in explicitly:
 
 ```powershell
-uvx chrome-devtools-mcp-canpoint --profile-mode copy --include-sensitive-profile-data -- npx -y chrome-devtools-mcp@latest --browser-url={browser_url}
+uvx chrome-devtools-mcp-wrapper --profile-mode copy --include-sensitive-profile-data -- npx -y chrome-devtools-mcp@latest --browser-url={browser_url}
 ```
 
 Security notes:
@@ -217,13 +217,13 @@ that happens.
 Use `--keep-profile` when debugging:
 
 ```powershell
-uvx chrome-devtools-mcp-canpoint --keep-profile -- npx -y chrome-devtools-mcp@latest --browser-url={browser_url}
+uvx chrome-devtools-mcp-wrapper --keep-profile -- npx -y chrome-devtools-mcp@latest --browser-url={browser_url}
 ```
 
 ## Options
 
 ```powershell
-uvx chrome-devtools-mcp-canpoint --help
+uvx chrome-devtools-mcp-wrapper --help
 ```
 
 Useful options:
@@ -249,7 +249,7 @@ Use the project virtual environment for local development:
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -e .
 .\.venv\Scripts\python.exe -m unittest discover -v
-.\.venv\Scripts\chrome-devtools-mcp-canpoint.exe --help
+.\.venv\Scripts\chrome-devtools-mcp-wrapper.exe --help
 ```
 
 Build distributions:

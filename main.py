@@ -1,4 +1,4 @@
-from chrome_devtools_mcp_canpoint.cli import main
+from chrome_devtools_mcp_wrapper.cli import main
 
 
 if __name__ == "__main__":

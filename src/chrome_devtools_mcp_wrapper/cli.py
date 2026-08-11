@@ -39,8 +39,8 @@ MCP_LAZY_TRIGGER_METHODS = frozenset({"tools/call", "resources/read", "prompts/g
 CHROME_DEVTOOLS_MCP_PACKAGE_NAME = "chrome-devtools-mcp"
 TOOLS_LIST_METADATA_TIMEOUT_SECONDS = 5.0
 MCP_PROTOCOL_VERSION = "2025-06-18"
-PACKAGE_VERSION = "0.1.9"
-DEBUG_LOG_ENV = "CHROME_DEVTOOLS_MCP_CANPOINT_LOG"
+PACKAGE_VERSION = "1.0.1"
+DEBUG_LOG_ENV = "CHROME_DEVTOOLS_MCP_WRAPPER_LOG"
 TOOLS_LIST_FALLBACK_RESOURCE = "_tools_list_fallback.json"
 MCP_EMPTY_LIST_RESULTS = {
     "resources/list": {"resources": []},
@@ -389,7 +389,7 @@ def json_rpc_initialize_response(request_id: object) -> bytes:
                 "tools": {},
             },
             "serverInfo": {
-                "name": "chrome-devtools-mcp-canpoint",
+                "name": "chrome-devtools-mcp-wrapper",
                 "version": PACKAGE_VERSION,
             },
         },
@@ -650,7 +650,7 @@ class DebugLogger:
     def __init__(self, path: Path | None = None):
         if path is None:
             path_value = os.environ.get(DEBUG_LOG_ENV)
-            path = Path(path_value) if path_value else Path(tempfile.gettempdir()) / "chrome-devtools-mcp-canpoint.log"
+            path = Path(path_value) if path_value else Path(tempfile.gettempdir()) / "chrome-devtools-mcp-wrapper.log"
         self.path = path
         self._lock = threading.Lock()
 

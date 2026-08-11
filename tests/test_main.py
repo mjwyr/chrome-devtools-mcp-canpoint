@@ -10,7 +10,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from chrome_devtools_mcp_canpoint import cli as main
+from chrome_devtools_mcp_wrapper import cli as main
 
 
 class RecordingBinarySink:
@@ -635,7 +635,7 @@ class WrapperHelpersTest(unittest.TestCase):
         _, payload = main.read_stdio_message(io.BytesIO(errors.getvalue()))
         response = json.loads(payload.decode("utf-8"))
         self.assertEqual(response["id"], 1)
-        self.assertEqual(response["result"]["serverInfo"]["name"], "chrome-devtools-mcp-canpoint")
+        self.assertEqual(response["result"]["serverInfo"]["name"], "chrome-devtools-mcp-wrapper")
 
     def test_bridge_mcp_client_stream_replays_initialize_before_first_trigger(self):
         initialize = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
