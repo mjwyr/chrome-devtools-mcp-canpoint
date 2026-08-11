@@ -257,3 +257,9 @@ Build distributions:
 ```powershell
 .\.venv\Scripts\python.exe -m build
 ```
+
+## Acknowledgments
+
+This project is promoted through the open-source promotion program of the
+[LINUX DO](https://linux.do) community. Thanks to LINUX DO for providing an
+open and friendly environment for sharing open-source projects.
