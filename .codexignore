@@ -1,0 +1,11 @@
+node_modules/
+.git/
+.venv/
+.tmp/
+.chrome-mcp-sessions/
+dist/
+build/
+*.egg-info/
+*.log
+*.lock
+target/

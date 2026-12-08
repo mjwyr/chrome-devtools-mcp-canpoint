@@ -1,141 +1,75 @@
-# PyPI Release Guide
+# PyPI 与 npm 发布
 
-This project publishes as `chrome-devtools-mcp-canpoint`.
+两个渠道使用相同版本：
 
-## Prerequisites
+- PyPI：`chrome-devtools-mcp-wrapper`
+- npm：`chrome-devtools-mcp-canpoint`（同名 wrapper 包已被其他作者占用）
 
-1. Register accounts:
-   - PyPI: https://pypi.org/account/register/
-   - TestPyPI: https://test.pypi.org/account/register/
-2. Enable 2FA on both accounts.
-3. Create API tokens on both sites.
-4. Use `__token__` as the username when uploading with `twine`.
-5. Use the full token value, including the `pypi-` prefix, as the password.
+npm 启动器参考 canpoint-mcp，通过 `uvx --from chrome-devtools-mcp-wrapper==<版本>`
+运行 Python 包。必须先发布 PyPI，再发布 npm。
 
-## Install Release Tools
+## 发布准备
 
-Run from the project root:
+同步 `pyproject.toml`、`src/chrome_devtools_mcp_wrapper/__init__.py` 和
+`npm/package.json` 的版本。安装开发依赖：
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install -U build twine
+.\.venv\Scripts\python.exe -m pip install -e . build twine
 ```
 
-## Clean Old Build Artifacts
+## 验证
 
 ```powershell
-Remove-Item -Recurse -Force dist, build -ErrorAction SilentlyContinue
-Remove-Item -Recurse -Force src\*.egg-info -ErrorAction SilentlyContinue
-```
-
-## Run Tests
-
-```powershell
+$env:CHROME_MCP_UPSTREAM_TESTS = '1'
+$env:CHROME_MCP_BROWSER_TESTS = '1'
 .\.venv\Scripts\python.exe -m unittest discover -v
+npm.cmd test --prefix npm
 ```
 
-## Build Distributions
+浏览器测试会安装、启动并卸载本地测试 PWA，最后清理测试会话。
 
-Preferred:
+## 构建及发布
+
+默认仅构建和验证，不上传：
 
 ```powershell
-.\.venv\Scripts\python.exe -m build --no-isolation
+.\.venv\Scripts\python.exe scripts/release.py
 ```
 
-If Windows file-lock cleanup causes trouble, build separately:
+脚本在干净的临时源码目录构建，排除旧 dist、build 和 egg-info，产物存入
+`dist/<版本>/`；使用 twine 校验 wheel/sdist，并执行 npm 发布预检。
+上传时仅选择本次版本的明确文件，不会误传历史产物。
+
+正式发布（用户授权后）：
 
 ```powershell
-.\.venv\Scripts\python.exe -m build --wheel --no-isolation
-.\.venv\Scripts\python.exe -m build --sdist --no-isolation
+.\.venv\Scripts\python.exe scripts/release.py --publish
 ```
 
-Expected files:
-
-```text
-dist/chrome_devtools_mcp_canpoint-<version>-py3-none-any.whl
-dist/chrome_devtools_mcp_canpoint-<version>.tar.gz
-```
-
-## Validate Distributions
+单独发布一个渠道：
 
 ```powershell
-.\.venv\Scripts\python.exe -m twine check dist/*
+.\.venv\Scripts\python.exe scripts/release.py --publish --platform pypi
+.\.venv\Scripts\python.exe scripts/release.py --publish --platform npm
 ```
 
-## Upload to TestPyPI
+PyPI 支持环境变量 `PYPI_TOKEN`、`UV_PUBLISH_TOKEN` 或 twine 自身凭据配置。
+npm 使用本机登录配置，并显式选择官方可写 registry。
+密钥不得写入项目、Git、命令参数或日志。
+
+PyPI/npm 都不能覆盖已有版本。部分渠道发布成功后，应只重试尚未成功的渠道。
+
+## 发布后验证
 
 ```powershell
-.\.venv\Scripts\python.exe -m twine upload --repository testpypi dist/*
+uvx --refresh --index-url https://pypi.org/simple --from chrome-devtools-mcp-wrapper==1.4.0 chrome-devtools-mcp-wrapper --help
+npx --yes --registry=https://registry.npmjs.org chrome-devtools-mcp-canpoint@1.4.0 --help
 ```
 
-Test the package from TestPyPI:
+如用户配置了第三方 PyPI/npm 镜像，新版本可能需要等待镜像同步。
+
+PWA 调用示例：
 
 ```powershell
-uvx --index-url https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/ chrome-devtools-mcp-canpoint --help
+npx -y chrome-devtools-mcp-canpoint@1.4.0 --connection-mode pipe -- npx -y chrome-devtools-mcp@1.13.0 --category-pwa
 ```
-
-## Upload to PyPI
-
-Only do this after TestPyPI works:
-
-```powershell
-.\.venv\Scripts\python.exe -m twine upload dist/*
-```
-
-## Verify Published Package
-
-```powershell
-uvx chrome-devtools-mcp-canpoint --help
-```
-
-Run with Chrome DevTools MCP:
-
-```powershell
-uvx chrome-devtools-mcp-canpoint -- npx -y chrome-devtools-mcp@latest --browser-url={browser_url} --no-usage-statistics
-```
-
-Codex config:
-
-```toml
-[mcp_servers.chrome-devtools]
-command = "uvx"
-args = [
-  "chrome-devtools-mcp-canpoint",
-  "--",
-  "npx",
-  "-y",
-  "chrome-devtools-mcp@latest",
-  "--browser-url={browser_url}",
-  "--no-usage-statistics"
-]
-startup_timeout_sec = 60
-```
-
-## Version Bump Checklist
-
-Before publishing another release:
-
-1. Update `version` in `pyproject.toml`.
-2. Remove old `dist/` files before rebuilding.
-3. Re-run tests.
-4. Rebuild `dist/`.
-5. Run `twine check dist/*`.
-6. Upload with `twine`.
-
-PyPI does not allow replacing an existing version. If upload returns `HTTPError:
-400 Bad Request`, first check whether the same version already exists:
-
-```powershell
-@'
-import json, urllib.error, urllib.request
-name = "chrome-devtools-mcp-canpoint"
-version = "0.1.1"
-try:
-    urllib.request.urlopen(f"https://pypi.org/pypi/{name}/{version}/json", timeout=15)
-    print(f"{name}=={version} already exists; bump the version")
-except urllib.error.HTTPError as exc:
-    print("not published yet" if exc.code == 404 else f"HTTP {exc.code}")
-'@ | .\.venv\Scripts\python.exe -
-```
-
-If an API token is pasted into chat, logs, or a public issue, revoke it in PyPI
-immediately and create a new project-scoped token before uploading again.

@@ -3,8 +3,8 @@ requires = ["setuptools>=69", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "chrome-devtools-mcp-canpoint"
-version = "0.1.10"
+name = "chrome-devtools-mcp-wrapper"
+version = "1.4.0"
 description = "Session-local Chrome launcher for Chrome DevTools MCP workflows."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -33,13 +33,13 @@ Homepage = "https://github.com/mjwyr/chrome-devtools-mcp-canpoint"
 Issues = "https://github.com/mjwyr/chrome-devtools-mcp-canpoint/issues"
 
 [project.scripts]
-chrome-devtools-mcp-canpoint = "chrome_devtools_mcp_canpoint.cli:main"
+chrome-devtools-mcp-wrapper = "chrome_devtools_mcp_wrapper.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-chrome_devtools_mcp_canpoint = ["_tools_list_fallback.json"]
+chrome_devtools_mcp_wrapper = ["_tools_list_fallback.json"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

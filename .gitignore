@@ -6,3 +6,7 @@ dist/
 *.egg-info/
 /.idea/
 /.venv/
+.tmp/
+node_modules/
+*.tgz
+npm/.npmrc

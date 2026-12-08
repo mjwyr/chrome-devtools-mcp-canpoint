@@ -224,6 +224,13 @@ class WrapperHelpersTest(unittest.TestCase):
             ("--browser-url=http://127.0.0.1:45678", "--no-usage-statistics"),
         )
 
+    def test_expand_downstream_command_preserves_json_and_unknown_braces(self):
+        args = ['--ws-headers={"X-Endpoint":"{browser_url}"}', '--value={literal}']
+        self.assertEqual(
+            main.expand_downstream_command(args, 45678, Path("profile")),
+            ['--ws-headers={"X-Endpoint":"http://127.0.0.1:45678"}', '--value={literal}'],
+        )
+
     def test_find_chrome_devtools_mcp_metadata_command_resolves_nested_npx_shim(self):
         def fake_which(name):
             return {"npx.cmd": r"C:\node\npx.cmd"}.get(name)
@@ -236,6 +243,8 @@ class WrapperHelpersTest(unittest.TestCase):
                     "cmd",
                     "/c",
                     "npx",
+                    "--prefix",
+                    "plugin data",
                     "-y",
                     "chrome-devtools-mcp@latest",
                     "--browser-url=http://127.0.0.1:45678",
@@ -246,31 +255,38 @@ class WrapperHelpersTest(unittest.TestCase):
         self.assertEqual(metadata.npx_command, r"C:\node\npx.cmd")
         self.assertEqual(metadata.package_spec, "chrome-devtools-mcp@latest")
         self.assertEqual(metadata.server_args, ("--browser-url=http://127.0.0.1:45678",))
+        self.assertEqual(metadata.npx_args, ("--prefix", "plugin data", "-y"))
 
-    def test_chrome_devtools_mcp_tools_list_metadata_reads_node_script_from_stdin(self):
-        completed = main.subprocess.CompletedProcess(
-            args=[],
-            returncode=0,
-            stdout='{"tools":[{"name":"sample"}]}',
-            stderr="",
+    def probe_tool_list(self, list_result):
+        responses = [
+            {"id": 1, "result": {"capabilities": {"tools": {}}}},
+            {"method": "notifications/tools/list_changed"},
+            {"id": 2, "result": list_result},
+        ]
+        command = main.ChromeDevToolsMcpMetadataCommand(
+            r"C:\node\npx.cmd", "chrome-devtools-mcp@latest", ("--config", "工具 config.json")
         )
+        with mock.patch.object(main.subprocess, "Popen") as popen:
+            process = popen.return_value.__enter__.return_value
+            process.stdin = RecordingBinarySink()
+            process.stdout = io.BytesIO(b"".join(main.encode_stdio_json(r) for r in responses))
+            metadata = main.chrome_devtools_mcp_tools_list_metadata(command, {})
+        self.assertEqual(popen.call_args.args[0], [
+            command.npx_command, "-y", command.package_spec, *command.server_args,
+        ])
+        requests = [json.loads(line) for line in process.stdin.getvalue().splitlines()]
+        self.assertEqual([r["method"] for r in requests],
+                         ["initialize", "notifications/initialized", "tools/list"])
+        return metadata
 
-        with mock.patch.object(main.subprocess, "run", return_value=completed) as run:
-            metadata = main.chrome_devtools_mcp_tools_list_metadata(
-                main.ChromeDevToolsMcpMetadataCommand(
-                    r"C:\node\npx.cmd",
-                    "chrome-devtools-mcp@latest",
-                    ("--browser-url=http://127.0.0.1:45678",),
-                ),
-                {"PATH": r"C:\node"},
-            )
+    def test_metadata_probe_uses_public_stdio_protocol(self):
+        result = {"tools": [{"name": "sample"}]}
+        self.assertEqual(self.probe_tool_list(result), result)
 
-        command = run.call_args.args[0]
-        self.assertEqual(command[:6], [r"C:\node\npx.cmd", "-y", "-p", "chrome-devtools-mcp@latest", "node", "--input-type=module"])
-        self.assertEqual(command[6], "-")
-        self.assertEqual(json.loads(command[7]), ["--browser-url=http://127.0.0.1:45678"])
-        self.assertIn("createMcpServer", run.call_args.kwargs["input"])
-        self.assertEqual(metadata["tools"][0]["name"], "sample")
+    def test_metadata_probe_rejects_invalid_tools_list(self):
+        for invalid in (None, [], {}, {"tools": {}}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.probe_tool_list(invalid)
 
     def test_resolve_chrome_path_uses_explicit_existing_path(self):
         path = Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe"
@@ -419,6 +435,29 @@ class WrapperHelpersTest(unittest.TestCase):
                 (selection.user_data_dir / "Default" / "Bookmarks").read_text(encoding="utf-8"),
                 "bookmarks",
             )
+
+    def test_fallback_tools_list_matches_page_id_routing_schema(self):
+        metadata = main.fallback_tools_list_metadata()
+        tools = {tool["name"]: tool for tool in metadata["tools"]}
+
+        # chrome-devtools-mcp 1.8.0 enables --page-id-routing by default, so
+        # the bundled snapshot must keep pageId required on page-scoped tools.
+        for name in ("click", "take_snapshot", "navigate_page", "evaluate_script"):
+            schema = tools[name]["inputSchema"]
+            self.assertIn("pageId", schema["properties"], name)
+            self.assertIn("pageId", schema.get("required", []), name)
+        for name in ("list_pages", "new_page"):
+            self.assertNotIn("pageId", tools[name]["inputSchema"]["properties"], name)
+
+    def test_fallback_tools_list_includes_latest_css_and_upload_schemas(self):
+        tools = {tool["name"]: tool for tool in main.fallback_tools_list_metadata()["tools"]}
+        css = tools["get_css_styles"]["inputSchema"]
+        self.assertEqual(set(css["required"]), {"pageId", "uid"})
+        self.assertEqual(css["properties"]["pageSize"]["default"], 10)
+        self.assertEqual(css["properties"]["pageIdx"]["default"], 0)
+        self.assertIn("filePaths", tools["upload_file"]["inputSchema"]["properties"])
+        self.assertIn("includeStackTraces", tools["list_console_messages"]["inputSchema"]["properties"])
+        self.assertIn("waitForStableDom", tools["evaluate_script"]["inputSchema"]["properties"])
 
     @unittest.skipUnless(os.name == "nt", "Windows-specific process tree cleanup")
     def test_terminate_process_uses_taskkill_process_tree_on_windows(self):
@@ -759,12 +798,138 @@ class WrapperHelpersTest(unittest.TestCase):
         self.assertEqual(response["id"], 2)
         self.assertEqual(response["result"]["tools"][0]["name"], "fallback")
 
+    def test_tools_list_provider_prefers_live_probe_over_bundled_fallback(self):
+        result = {"tools": [{"name": "probed"}]}
+
+        with mock.patch.object(main, "chrome_devtools_mcp_tools_list_metadata", return_value=result) as probe, mock.patch.object(
+            main, "fallback_tools_list_metadata", return_value={"tools": [{"name": "fallback"}]}
+        ) as fallback:
+            provider = main.make_tools_list_metadata_provider(
+                [
+                    r"C:\node\npx.cmd",
+                    "-y",
+                    "chrome-devtools-mcp@latest",
+                    "--browser-url=http://127.0.0.1:45678",
+                ],
+                {"PATH": r"C:\node"},
+            )
+
+            self.assertEqual(provider()["tools"][0]["name"], "probed")
+            self.assertEqual(provider()["tools"][0]["name"], "probed")
+
+        probe.assert_called_once()
+        fallback.assert_not_called()
+
+    def test_tools_list_provider_falls_back_when_probe_fails(self):
+        with mock.patch.object(
+            main, "chrome_devtools_mcp_tools_list_metadata", side_effect=RuntimeError("probe unavailable")
+        ), mock.patch.object(
+            main, "fallback_tools_list_metadata", return_value={"tools": [{"name": "fallback"}]}
+        ) as fallback:
+            provider = main.make_tools_list_metadata_provider(
+                [r"C:\node\npx.cmd", "-y", "chrome-devtools-mcp@latest"],
+                {},
+            )
+
+            self.assertEqual(provider()["tools"][0]["name"], "fallback")
+
+        fallback.assert_called_once()
+
+    def test_configured_tools_never_use_default_snapshot_when_probe_fails(self):
+        for args in (
+            ("--config", "settings.json"), ("--memory-debugging",),
+            ("--no-javascript-evaluation",), ("--no-page-id-routing",),
+            ("--pageIdRouting=false",), ("--category-debugging=false",),
+            ("--slim",), ("--experimental-screencast",),
+        ):
+            with self.subTest(args=args), mock.patch.object(
+                main, "chrome_devtools_mcp_tools_list_metadata", side_effect=RuntimeError("offline")
+            ), mock.patch.object(main, "fallback_tools_list_metadata") as fallback:
+                provider = main.make_tools_list_metadata_provider(
+                    ["npx", "-y", "chrome-devtools-mcp@latest", *args], {}
+                )
+                with self.assertRaisesRegex(RuntimeError, "configured downstream"):
+                    provider()
+                fallback.assert_not_called()
+
+    def test_bundled_snapshot_is_only_used_for_compatible_commands(self):
+        for package, args, expected in (
+            ("latest", ("--browser-url=http://127.0.0.1:9222", "--no-usage-statistics"), True),
+            (main.TOOLS_LIST_FALLBACK_VERSION, ("-u", "http://127.0.0.1:9222"), True),
+            ("1.8.0", (), False),
+            ("latest", ("--browser-url",), False),
+            ("latest", ("--future-tool-option",), False),
+        ):
+            with self.subTest(package=package, args=args):
+                self.assertEqual(main.can_use_bundled_tools_list(
+                    main.ChromeDevToolsMcpMetadataCommand("npx", f"chrome-devtools-mcp@{package}", args)
+                ), expected)
+
+    def test_failed_configured_discovery_requests_real_tools_without_chrome(self):
+        messages = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        ]
+        source = io.BytesIO(b"".join(main.encode_stdio_json(message) for message in messages))
+        target = RecordingBinarySink()
+        starts = []
+        provider = mock.Mock(side_effect=RuntimeError("configured downstream required"))
+        main.bridge_mcp_client_stream(
+            source, target, lambda: starts.append("start"),
+            RecordingBinarySink(), io.StringIO(), provider,
+        )
+        self.assertEqual(starts, [])
+        forwarded = [json.loads(line) for line in target.getvalue().splitlines()]
+        self.assertEqual(forwarded, messages)
+
+    def test_config_discovery_respects_explicit_plugin_and_global_precedence(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(main.sys, "platform", "win32"):
+            root = Path(directory)
+            plugin = root / "plugin" / "cd4a.config.json"
+            global_config = root / "Google" / "cd4a" / "config.json"
+            env = {"PLUGIN_DATA": str(plugin.parent), "LOCALAPPDATA": directory}
+            command = main.ChromeDevToolsMcpMetadataCommand("npx", "chrome-devtools-mcp@latest", ())
+            for path in (global_config, plugin):
+                path.parent.mkdir(parents=True)
+                path.write_text("{}", encoding="utf-8")
+                self.assertEqual(main.upstream_config_path(command, env), path)
+            self.assertFalse(main.can_use_bundled_tools_list(command, env))
+            env["CHROME_DEVTOOLS_MCP_NO_CONFIG_DISCOVERY"] = "1"
+            self.assertIsNone(main.upstream_config_path(command, env))
+            explicit = main.ChromeDevToolsMcpMetadataCommand("npx", command.package_spec, ("--config=local.json",))
+            self.assertEqual(main.upstream_config_path(explicit, env), Path("local.json"))
+
+    def test_browserless_file_calls_and_subsequent_discovery_use_the_running_server(self):
+        messages = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "get_heapsnapshot_summary"}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "take_heapsnapshot"}},
+        ]
+        source = io.BytesIO(b"".join(main.encode_stdio_json(message) for message in messages))
+        start_chrome = mock.Mock()
+        provider = mock.Mock()
+        target = RecordingBinarySink()
+        main.bridge_mcp_client_stream(source, target, start_chrome, RecordingBinarySink(), io.StringIO(),
+                                      provider, browserless_tools=main.BROWSERLESS_HEAP_TOOLS)
+        self.assertEqual([json.loads(line) for line in target.getvalue().splitlines()], messages)
+        start_chrome.assert_called_once_with()
+        provider.assert_not_called()
+
+    def test_package_and_protocol_versions_match_project_version(self):
+        project = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        self.assertIn(f'version = "{main.PACKAGE_VERSION}"', project.read_text(encoding="utf-8"))
+        response = json.loads(main.json_rpc_initialize_response(1))
+        self.assertEqual(response["result"]["serverInfo"]["version"], main.__version__)
+
     def test_tools_list_provider_uses_fallback_without_running_npx(self):
         with mock.patch.object(main.subprocess, "run") as run, mock.patch.object(
             main, "fallback_tools_list_metadata", return_value={"tools": [{"name": "fallback"}]}
         ):
             provider = main.make_tools_list_metadata_provider(
-                [r"C:\node\npx.cmd", "-y", "chrome-devtools-mcp@latest"],
+                ["some-other-mcp-server", "--flag"],
                 {},
             )
 
@@ -828,7 +993,9 @@ class WrapperHelpersTest(unittest.TestCase):
         process.poll.return_value = 0
         process.wait.return_value = 0
 
-        with mock.patch.object(main.subprocess, "Popen", return_value=process) as popen:
+        with mock.patch.object(main.subprocess, "Popen", return_value=process) as popen, mock.patch.object(
+            main, "create_process_job", return_value=mock.Mock()
+        ) as create_job:
             target = main.LazyDownstreamTarget(
                 ["npx", "chrome-devtools-mcp"],
                 {},
@@ -844,6 +1011,9 @@ class WrapperHelpersTest(unittest.TestCase):
 
             target.write(b"Content-Length: 2\r\n\r\n{}")
             target.flush()
+            target.terminate()
+            create_job.return_value.add_process.assert_called_once_with(process)
+            create_job.return_value.close.assert_called_once()
 
         popen.assert_called_once()
         self.assertEqual(process.stdin.getvalue(), b"Content-Length: 2\r\n\r\n{}")

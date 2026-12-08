@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-`chrome-devtools-mcp-canpoint` is a Python package that wraps downstream Chrome
+`chrome-devtools-mcp-wrapper` is a Python package that wraps downstream Chrome
 DevTools MCP commands with a session-local Chrome launcher.
 
 The wrapper selects a random remote debugging port, prepares a session-specific
@@ -11,11 +11,16 @@ process, and cleans up the Chrome process/profile when the session exits. Chrome
 starts lazily by default, so MCP startup and tool discovery can finish before a
 browser is opened.
 
-The package is implemented under `src/chrome_devtools_mcp_canpoint/` and exposes
+`--connection-mode attach` is the exception: it adds the official
+`--auto-connect` option so the downstream MCP controls a Chrome the user already
+runs. In that mode the wrapper must never launch, close, or clean up Chrome or
+its profile.
+
+The package is implemented under `src/chrome_devtools_mcp_wrapper/` and exposes
 the console script:
 
 ```powershell
-chrome-devtools-mcp-canpoint
+chrome-devtools-mcp-wrapper
 ```
 
 ## Development Commands
@@ -25,7 +30,7 @@ Use the project virtual environment when available:
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -e .
 .\.venv\Scripts\python.exe -m unittest discover -v
-.\.venv\Scripts\chrome-devtools-mcp-canpoint.exe --help
+.\.venv\Scripts\chrome-devtools-mcp-wrapper.exe --help
 ```
 
 Build package artifacts:
@@ -69,7 +74,7 @@ Before building for PyPI:
 Suggested cleanup command on PowerShell:
 
 ```powershell
-Remove-Item -Recurse -Force dist, build, src\chrome_devtools_mcp_canpoint.egg-info
+Remove-Item -Recurse -Force dist, build, src\chrome_devtools_mcp_wrapper.egg-info
 ```
 
 Then rebuild:

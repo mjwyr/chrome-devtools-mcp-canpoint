@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Sequence
 
+from . import __version__
+
 
 DEFAULT_CHROME_PATHS = (
     Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
@@ -35,12 +37,26 @@ DEFAULT_SESSION_ROOT_NAME = ".chrome-mcp-sessions"
 PROFILE_MODES = ("isolated", "inherit", "copy")
 WINDOW_MODES = ("quiet", "visible", "headless")
 LAUNCH_MODES = ("lazy", "eager")
+CONNECTION_MODES = ("port", "pipe", "attach")
+# Official option names normalized by normalize_official_option().
+ATTACH_ENDPOINT_OPTIONS = frozenset({"browserurl", "wsendpoint", "autoconnect"})
+ATTACH_BLOCKED_OPTIONS = frozenset({"isolated", "executablepath", "categorypwa"})
+OFFICIAL_SHORT_OPTIONS = {"-u": "browserurl", "-w": "wsendpoint", "-e": "executablepath"}
+WRAPPER_PLACEHOLDERS = ("{browser_url}", "{devtools_url}", "{port}", "{user_data_dir}")
 MCP_LAZY_TRIGGER_METHODS = frozenset({"tools/call", "resources/read", "prompts/get"})
+BROWSERLESS_HEAP_TOOLS = frozenset({
+    "analyze_heapsnapshot_contexts", "close_heapsnapshot", "compare_heapsnapshots",
+    "get_heapsnapshot_class_nodes", "get_heapsnapshot_details", "get_heapsnapshot_dominators",
+    "get_heapsnapshot_duplicate_strings", "get_heapsnapshot_edges", "get_heapsnapshot_object_details",
+    "get_heapsnapshot_retainers", "get_heapsnapshot_retaining_paths", "get_heapsnapshot_summary",
+    "query_heapsnapshot_objects",
+})
 CHROME_DEVTOOLS_MCP_PACKAGE_NAME = "chrome-devtools-mcp"
-TOOLS_LIST_METADATA_TIMEOUT_SECONDS = 5.0
+TOOLS_LIST_METADATA_TIMEOUT_SECONDS = 15.0
 MCP_PROTOCOL_VERSION = "2025-06-18"
-PACKAGE_VERSION = "0.1.10"
-DEBUG_LOG_ENV = "CHROME_DEVTOOLS_MCP_CANPOINT_LOG"
+PACKAGE_VERSION = __version__
+TOOLS_LIST_FALLBACK_VERSION = "1.13.0"
+DEBUG_LOG_ENV = "CHROME_DEVTOOLS_MCP_WRAPPER_LOG"
 TOOLS_LIST_FALLBACK_RESOURCE = "_tools_list_fallback.json"
 MCP_EMPTY_LIST_RESULTS = {
     "resources/list": {"resources": []},
@@ -110,6 +126,46 @@ class ChromeDevToolsMcpMetadataCommand:
     npx_command: str
     package_spec: str
     server_args: tuple[str, ...]
+    npx_args: tuple[str, ...] = ()
+
+    def supports_since(self, major: int, minor: int, *, assume_unknown: bool = False) -> bool:
+        _, _, version = self.package_spec.partition("@")
+        if version in {"", "latest"}:
+            return True
+        parts = version.lstrip("^~").removeprefix("v").split(".")
+        if len(parts) < 2 or not all(part.isdigit() for part in parts[:2]):
+            return assume_unknown
+        if (int(parts[0]), int(parts[1])) >= (major, minor):
+            return True
+        # A caret range with an older lower bound can install a newer minor.
+        return assume_unknown and version.startswith("^")
+
+
+def upstream_config_path(command: ChromeDevToolsMcpMetadataCommand, env: Mapping[str, str]) -> Path | None:
+    args = iter(command.server_args)
+    for arg in args:
+        option, separator, value = arg.partition("=")
+        if option == "--config":
+            config_path = value if separator else next(args, "")
+            if config_path and (separator or not config_path.startswith("-")):
+                return Path(config_path)
+    if env.get("CHROME_DEVTOOLS_MCP_NO_CONFIG_DISCOVERY") or not command.supports_since(1, 11, assume_unknown=True):
+        return None
+
+    # Mirror the official ConfigLocator precedence. A config may enable its
+    # own watcher, so discovery for a configured server must use that session.
+    candidates = []
+    if env.get("PLUGIN_DATA"):
+        candidates.append(Path(env["PLUGIN_DATA"]) / "cd4a.config.json")
+    if sys.platform == "win32" and env.get("LOCALAPPDATA"):
+        global_dir = Path(env["LOCALAPPDATA"]) / "Google"
+    elif sys.platform != "win32" and Path(env.get("XDG_CONFIG_HOME", "")).is_absolute():
+        global_dir = Path(env["XDG_CONFIG_HOME"])
+    else:
+        home_dir = env.get("USERPROFILE" if sys.platform == "win32" else "HOME")
+        global_dir = (Path(home_dir) if home_dir else Path.home()) / ".config"
+    candidates.append(global_dir / "cd4a" / "config.json")
+    return next((path for path in candidates if path.is_file()), None)
 
 
 def find_free_port(host: str = "127.0.0.1") -> int:
@@ -174,7 +230,14 @@ def expand_downstream_command(
         "port": str(port),
         "user_data_dir": str(user_data_dir),
     }
-    return [arg.format(**replacements) for arg in command]
+    # Only expand our placeholders: downstream options can contain literal JSON
+    # (for example --ws-headers) whose braces must reach the official CLI intact.
+    expanded = []
+    for arg in command:
+        for name, value in replacements.items():
+            arg = arg.replace("{" + name + "}", value)
+        expanded.append(arg)
+    return expanded
 
 
 def is_npx_executable(value: str) -> bool:
@@ -222,6 +285,7 @@ def find_chrome_devtools_mcp_metadata_command(
                     npx_command=resolve_windows_command_shim(value),
                     package_spec=package_spec,
                     server_args=tuple(command[package_index + 1 :]),
+                    npx_args=tuple(command[index + 1 : package_index]),
                 )
     return None
 
@@ -231,72 +295,73 @@ def chrome_devtools_mcp_tools_list_metadata(
     env: Mapping[str, str],
     timeout_seconds: float = TOOLS_LIST_METADATA_TIMEOUT_SECONDS,
 ) -> dict:
-    script = r"""
-import fs from 'node:fs';
-import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+    """Ask the installed server over MCP, using only its public stdio interface."""
+    npx_args = list(metadata_command.npx_args)
+    if not any(arg in {"-y", "--yes", "--no-yes"} for arg in npx_args):
+        npx_args.insert(0, "-y")
+    command = [
+        metadata_command.npx_command, *npx_args, metadata_command.package_spec,
+        *metadata_command.server_args,
+    ]
+    probe_env = {
+        **env, "CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS": "1",
+        "CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS": "1",
+    }
+    with tempfile.TemporaryFile() as errors, subprocess.Popen(
+        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+        env=probe_env, start_new_session=os.name != "nt",
+    ) as process:
+        assert process.stdin is not None and process.stdout is not None
 
-const packageName = 'chrome-devtools-mcp';
-const serverArgs = JSON.parse(process.argv[2] ?? '[]');
-let packageRoot;
+        def stop_probe():
+            if os.name == "nt":
+                terminate_process(process)
+            else:
+                # npx starts Node as a child. Both can hold the stdio pipes open.
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
-for (const entry of (process.env.PATH || '').split(path.delimiter)) {
-  if (!entry) {
-    continue;
-  }
-  const candidate = path.resolve(entry, '..', packageName);
-  if (fs.existsSync(path.join(candidate, 'package.json'))) {
-    packageRoot = candidate;
-    break;
-  }
-}
+        def send(message):
+            process.stdin.write(encode_stdio_json({"jsonrpc": "2.0", **message}))
+            process.stdin.flush()
 
-if (!packageRoot) {
-  throw new Error(`Could not locate ${packageName} from npx PATH.`);
-}
+        def request(request_id, method, params):
+            send({"id": request_id, "method": method, "params": params})
+            for line in process.stdout:
+                reply = json.loads(line)
+                if not isinstance(reply, dict):
+                    raise ValueError("Invalid JSON-RPC metadata response")
+                if reply.get("id") == request_id and "method" not in reply:
+                    if "error" in reply:
+                        raise RuntimeError(f"{method}: {reply['error']}")
+                    return reply["result"]
+            end = errors.seek(0, os.SEEK_END)
+            errors.seek(max(0, end - 2048))
+            detail = errors.read().decode("utf-8", errors="replace").strip()
+            raise RuntimeError(detail or f"Metadata probe closed before replying to {method}")
 
-const importFromRoot = async relativePath => {
-  return import(pathToFileURL(path.join(packageRoot, relativePath)).href);
-};
-
-const { parseArguments } = await importFromRoot('build/src/bin/chrome-devtools-mcp-cli-options.js');
-const { VERSION } = await importFromRoot('build/src/version.js');
-const { createMcpServer } = await importFromRoot('build/src/index.js');
-
-process.argv = ['node', 'chrome-devtools-mcp', ...serverArgs];
-const args = parseArguments(VERSION);
-const { server } = await createMcpServer(args, {});
-const handler = server.server._requestHandlers.get('tools/list');
-if (!handler) {
-  throw new Error('chrome-devtools-mcp did not register a tools/list handler.');
-}
-
-const result = await handler({ method: 'tools/list', params: {} }, {});
-console.log(JSON.stringify(result));
-process.exit(0);
-"""
-    result = subprocess.run(
-        [
-            metadata_command.npx_command,
-            "-y",
-            "-p",
-            metadata_command.package_spec,
-            "node",
-            "--input-type=module",
-            "-",
-            json.dumps(list(metadata_command.server_args)),
-        ],
-        input=script,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=dict(env),
-        timeout=timeout_seconds,
-        check=False,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(result.stderr.strip() or f"metadata probe exited {result.returncode}")
-    return json.loads(result.stdout)
+        timer = threading.Timer(timeout_seconds, stop_probe)
+        timer.start()
+        try:
+            request(1, "initialize", {
+                "protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {},
+                "clientInfo": {"name": "chrome-devtools-mcp-wrapper", "version": PACKAGE_VERSION},
+            })
+            send({"method": "notifications/initialized"})
+            result = request(2, "tools/list", {})
+            if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
+                raise ValueError("metadata probe did not return a tools list")
+            return result
+        finally:
+            timer.cancel()
+            timer.join()
+            try:
+                process.stdin.close()
+                process.wait(timeout=1)
+            except (OSError, subprocess.TimeoutExpired):
+                stop_probe()
 
 
 def fallback_tools_list_metadata() -> dict:
@@ -304,13 +369,68 @@ def fallback_tools_list_metadata() -> dict:
     return json.loads(resource.read_text(encoding="utf-8"))
 
 
-def make_tools_list_metadata_provider(command: Sequence[str], env: Mapping[str, str]):
+def can_use_bundled_tools_list(
+    metadata_command: ChromeDevToolsMcpMetadataCommand, env: Mapping[str, str] = os.environ
+) -> bool:
+    """Use the default snapshot only for known versions and schema-neutral flags."""
+    if metadata_command.package_spec not in {
+        CHROME_DEVTOOLS_MCP_PACKAGE_NAME,
+        f"{CHROME_DEVTOOLS_MCP_PACKAGE_NAME}@latest",
+        f"{CHROME_DEVTOOLS_MCP_PACKAGE_NAME}@{TOOLS_LIST_FALLBACK_VERSION}",
+    } or upstream_config_path(metadata_command, env) is not None:
+        return False
+    # Be conservative about new options: --config, categories, memory debugging,
+    # page routing, slim, etc. must be resolved by the actual downstream server.
+    # Connection selectors (attach mode) do not change the tool schema.
+    value_options = {
+        "--browser-url", "--browserUrl", "-u", "--log-file", "--logFile",
+        "--user-data-dir", "--userDataDir", "--channel",
+    }
+    boolean_options = {
+        "--usage-statistics", "--usageStatistics",
+        "--no-usage-statistics", "--no-usageStatistics",
+        "--performance-crux", "--performanceCrux",
+        "--no-performance-crux", "--no-performanceCrux",
+        "--auto-connect", "--autoConnect",
+    }
+    args = iter(metadata_command.server_args)
+    for arg in args:
+        option, separator, _ = arg.partition("=")
+        if option in value_options:
+            if not separator and next(args, None) is None:
+                return False
+        elif option not in boolean_options:
+            return False
+    return True
+
+
+def make_tools_list_metadata_provider(command: Sequence[str], env: Mapping[str, str], log_target=None):
     cached_result: dict | None = None
+    metadata_command = find_chrome_devtools_mcp_metadata_command(command)
 
     def provider() -> dict:
         nonlocal cached_result
-        if cached_result is None:
-            cached_result = fallback_tools_list_metadata()
+        if cached_result is not None:
+            return cached_result
+        # Probe the actual downstream chrome-devtools-mcp package so the schema
+        # always matches the installed version (for example 1.8.0 made pageId
+        # required on page-scoped tools). Fall back to the bundled snapshot
+        # when the downstream is not an npx chrome-devtools-mcp command or the
+        # probe cannot run.
+        if metadata_command is not None:
+            try:
+                cached_result = chrome_devtools_mcp_tools_list_metadata(metadata_command, env)
+                if log_target is not None:
+                    print("tools/list resolved from live chrome-devtools-mcp probe", file=log_target)
+                return cached_result
+            except Exception as exc:
+                if not can_use_bundled_tools_list(metadata_command, env):
+                    # Let the bridge request tools/list from the real server.
+                    # A default snapshot would silently ignore configured tools.
+                    raise RuntimeError("tools/list requires the configured downstream server") from exc
+                if log_target is not None:
+                    print(f"tools/list probe failed, using bundled snapshot: {exc}", file=log_target)
+        cached_result = fallback_tools_list_metadata()
         return cached_result
 
     return provider
@@ -386,10 +506,11 @@ def json_rpc_initialize_response(request_id: object) -> bytes:
         {
             "protocolVersion": MCP_PROTOCOL_VERSION,
             "capabilities": {
-                "tools": {},
+                "tools": {"listChanged": True},
+                "logging": {},
             },
             "serverInfo": {
-                "name": "chrome-devtools-mcp-canpoint",
+                "name": "chrome-devtools-mcp-wrapper",
                 "version": PACKAGE_VERSION,
             },
         },
@@ -664,7 +785,7 @@ class DebugLogger:
     def __init__(self, path: Path | None = None):
         if path is None:
             path_value = os.environ.get(DEBUG_LOG_ENV)
-            path = Path(path_value) if path_value else Path(tempfile.gettempdir()) / "chrome-devtools-mcp-canpoint.log"
+            path = Path(path_value) if path_value else Path(tempfile.gettempdir()) / "chrome-devtools-mcp-wrapper.log"
         self.path = path
         self._lock = threading.Lock()
 
@@ -904,6 +1025,145 @@ class ChromeSessionManager:
             remove_directory_with_retries(self._profile_plan.user_data_dir)
 
 
+class PipeSessionManager:
+    """Prepare the profile; the official MCP owns Chrome and its CDP pipe."""
+
+    def __init__(self, profile_plan: ProfilePlan, keep_profile: bool) -> None:
+        self._profile_plan = profile_plan
+        self._keep_profile = keep_profile
+        self._materialized = False
+
+    def ensure_started(self) -> None:
+        if not self._materialized:
+            materialize_profile(self._profile_plan)
+            self._materialized = True
+
+    def cleanup(self) -> None:
+        if not self._materialized:
+            return
+        self._materialized = False
+        if self._profile_plan.generated_session_dir:
+            terminate_chrome_profile_processes(self._profile_plan.user_data_dir)
+            if not self._keep_profile:
+                remove_directory_with_retries(self._profile_plan.user_data_dir)
+
+
+class AttachSessionManager:
+    """Use a Chrome the user already runs. Never launch, close, or clean it up."""
+
+    def ensure_started(self) -> None:
+        pass
+
+    def cleanup(self) -> None:
+        pass
+
+
+def normalize_official_option(option: str) -> str:
+    return OFFICIAL_SHORT_OPTIONS.get(option) or option.lstrip("-").replace("-", "").lower()
+
+
+def configure_attach_command(command: Sequence[str], args) -> list[str]:
+    """Point the official MCP at an already running Chrome via --auto-connect."""
+    launch_only = [
+        option for option, used in (
+            ("--profile-mode", args.profile_mode != "isolated"),
+            ("--source-user-data-dir", bool(args.source_user_data_dir)),
+            ("--source-profile", args.source_profile != DEFAULT_SOURCE_PROFILE),
+            ("--include-sensitive-profile-data", args.include_sensitive_profile_data),
+            ("--keep-profile", args.keep_profile),
+            ("--headless", args.headless or args.window_mode == "headless"),
+            ("--chrome-arg", bool(args.chrome_arg)),
+        ) if used
+    ]
+    if launch_only:
+        raise ValueError(
+            f"{', '.join(launch_only)} cannot be used with attach mode because the wrapper does not launch Chrome. "
+            "All profiles of one Chrome instance share its debugging connection; "
+            "use --user-data-dir to choose between separate Chrome instances."
+        )
+    for arg in command:
+        for placeholder in WRAPPER_PLACEHOLDERS:
+            if placeholder in arg:
+                raise ValueError(f"{placeholder} is not available in attach mode; the wrapper owns no Chrome endpoint")
+
+    metadata = find_chrome_devtools_mcp_metadata_command(command)
+    if metadata is None:
+        raise ValueError("attach mode requires an npx chrome-devtools-mcp command after --")
+    cli_options = {
+        normalize_official_option(arg.partition("=")[0]) for arg in metadata.server_args if arg.startswith("-")
+    }
+    options = set(cli_options)
+    config_path = upstream_config_path(metadata, os.environ)
+    if config_path is not None:
+        config = json.loads(config_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(config, dict):
+            raise ValueError("Official MCP config must be a JSON object")
+        # Only enabled settings matter: autoConnect=false is overridden by the CLI flag.
+        options.update(normalize_official_option(key) for key, value in config.items() if value)
+
+    blocked = sorted(options & ATTACH_BLOCKED_OPTIONS)
+    if blocked:
+        raise ValueError(f"{blocked[0]} conflicts with attach mode; it only applies when the official MCP launches Chrome")
+    result = list(command)
+    if not options & ATTACH_ENDPOINT_OPTIONS:
+        result.append("--auto-connect")
+    if args.user_data_dir:
+        if options & {"browserurl", "wsendpoint"}:
+            raise ValueError("--user-data-dir selects an auto-connect target; do not combine it with --browser-url or --ws-endpoint")
+        if "userdatadir" in cli_options:
+            raise ValueError("Pass --user-data-dir either before -- or to the official MCP, not both")
+        user_data_dir = Path(args.user_data_dir).expanduser().resolve()
+        if not user_data_dir.is_dir():
+            raise ValueError(f"Chrome user data directory does not exist: {user_data_dir}")
+        result.append(f"--user-data-dir={user_data_dir}")
+    return result
+
+
+def configure_pipe_command(command: Sequence[str], args, profile_plan: ProfilePlan) -> list[str]:
+    metadata = find_chrome_devtools_mcp_metadata_command(command)
+    if metadata is None:
+        raise ValueError("pipe mode requires an npx chrome-devtools-mcp command after --")
+    if args.profile_mode == "inherit":
+        raise ValueError("pipe mode requires an isolated or copied profile; use --profile-mode copy")
+    # These options would bypass the session profile or the required CDP pipe.
+    blocked = {"browserurl", "wsendpoint", "autoconnect", "userdatadir", "isolated", "executablepath", "channel"}
+    for arg in metadata.server_args:
+        if not arg.startswith("-"):
+            continue
+        option = arg.partition("=")[0]
+        normalized = option.lstrip("-").replace("-", "").lower()
+        if normalized in blocked or option in {"-u", "-w", "-e"}:
+            raise ValueError(f"{option} conflicts with pipe mode; set browser/profile options before --")
+    config_path = upstream_config_path(metadata, os.environ)
+    if config_path is not None:
+        config = json.loads(config_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(config, dict):
+            raise ValueError("Official MCP config must be a JSON object")
+        for key in config:
+            if key.replace("-", "").lower() in blocked or key in {"u", "w", "e"}:
+                raise ValueError(f"Config option {key} conflicts with pipe mode")
+    result = list(command)
+    try:
+        executable = resolve_chrome_path(args.chrome_path)
+    except FileNotFoundError:
+        # Official discovery and offline heap tools can run without Chrome.
+        # Puppeteer checks the executable when a browser-backed tool needs it.
+        executable = args.chrome_path or os.environ.get("CHROME_PATH")
+    if executable:
+        result.append(f"--executable-path={executable}")
+    result.extend([
+        f"--user-data-dir={profile_plan.user_data_dir}",
+        f"--headless={'true' if args.headless or args.window_mode == 'headless' else 'false'}",
+    ])
+    chrome_args = list(args.chrome_arg)
+    if profile_plan.profile_directory:
+        chrome_args.append(f"--profile-directory={profile_plan.profile_directory}")
+    if args.window_mode == "quiet" and not args.headless:
+        chrome_args.append("--start-minimized")
+    result.extend(f"--chrome-arg={value}" for value in chrome_args)
+    return result
+
+
 def terminate_process(process: subprocess.Popen[bytes], timeout_seconds: float = 5) -> None:
     if process.poll() is not None:
         return
@@ -975,6 +1235,8 @@ def bridge_mcp_client_stream(
     tools_list_metadata_provider=None,
     suppressed_response_ids=None,
     suppressed_lock=None,
+    live_config=False,
+    browserless_tools=frozenset(),
 ) -> None:
     try:
         initialize_message: tuple[bytes, bytes] | None = None
@@ -990,7 +1252,7 @@ def bridge_mcp_client_stream(
             method = json_rpc_message.get("method") if json_rpc_message is not None else None
             print(f"client method: {method}", file=log_target)
 
-            if method == "initialize" and json_rpc_message is not None and "id" in json_rpc_message:
+            if method == "initialize" and not live_config and "id" in json_rpc_message:
                 initialize_message = (headers, payload)
                 if suppressed_response_ids is not None and suppressed_lock is not None:
                     with suppressed_lock:
@@ -1000,10 +1262,11 @@ def bridge_mcp_client_stream(
                 print("answered initialize locally", file=log_target)
                 continue
 
-            if method == "notifications/initialized" and json_rpc_message is not None:
+            if method == "notifications/initialized" and not live_config:
                 initialized_message = (headers, payload)
-                print("stored initialized notification", file=log_target)
-                continue
+                if not downstream_initialized:
+                    print("stored initialized notification", file=log_target)
+                    continue
 
             if method in MCP_EMPTY_LIST_RESULTS and json_rpc_message is not None:
                 if "id" in json_rpc_message:
@@ -1017,23 +1280,22 @@ def bridge_mcp_client_stream(
                     print(f"answered {method} locally", file=log_target)
                 continue
 
-            if method == "tools/list" and json_rpc_message is not None:
-                if tools_list_metadata_provider is not None and "id" in json_rpc_message:
-                    try:
-                        metadata = tools_list_metadata_provider()
-                    except Exception as exc:
-                        print(
-                            f"Failed to synthesize chrome-devtools-mcp tools/list metadata: {exc}",
-                            file=log_target,
-                        )
-                    else:
-                        error_target.write(
-                            json_rpc_result_response(json_rpc_message.get("id"), metadata)
-                        )
-                        error_target.flush()
-                        print("answered tools/list from synthesized metadata", file=log_target)
-                        continue
+            if (method == "tools/list" and not live_config and not downstream_initialized
+                    and tools_list_metadata_provider is not None and "id" in json_rpc_message):
+                try:
+                    metadata = tools_list_metadata_provider()
+                except Exception as exc:
+                    print(f"Failed to synthesize chrome-devtools-mcp tools/list metadata: {exc}", file=log_target)
+                else:
+                    error_target.write(json_rpc_result_response(json_rpc_message.get("id"), metadata))
+                    error_target.flush()
+                    print("answered tools/list from synthesized metadata", file=log_target)
+                    continue
 
+            params = json_rpc_message.get("params") if json_rpc_message else None
+            name = params.get("name") if method == "tools/call" and isinstance(params, dict) else None
+            browserless = isinstance(name, str) and name in browserless_tools
+            if method in MCP_LAZY_TRIGGER_METHODS and not browserless:
                 try:
                     ensure_chrome()
                 except Exception as exc:
@@ -1043,38 +1305,12 @@ def bridge_mcp_client_stream(
                     else:
                         print(f"Chrome startup failed: {exc}", file=log_target)
                     continue
-                if not downstream_initialized:
-                    print("replaying startup messages to downstream", file=log_target)
-                    if initialize_message is not None:
-                        target.write(initialize_message[0])
-                        target.write(initialize_message[1])
-                    if initialized_message is not None:
-                        target.write(initialized_message[0])
-                        target.write(initialized_message[1])
-                    target.flush()
-                    downstream_initialized = True
-
-            if method in MCP_LAZY_TRIGGER_METHODS:
-                try:
-                    ensure_chrome()
-                except Exception as exc:
-                    if "id" in json_rpc_message:
-                        error_target.write(json_rpc_startup_error(json_rpc_message.get("id"), exc))
-                        error_target.flush()
-                    else:
-                        print(f"Chrome startup failed: {exc}", file=log_target)
-                    continue
-                if not downstream_initialized:
-                    print("replaying startup messages to downstream", file=log_target)
-                    if initialize_message is not None:
-                        target.write(initialize_message[0])
-                        target.write(initialize_message[1])
-                    if initialized_message is not None:
-                        target.write(initialized_message[0])
-                        target.write(initialized_message[1])
-                    target.flush()
-                    downstream_initialized = True
-
+            if not downstream_initialized:
+                for startup_message in (initialize_message, initialized_message):
+                    if startup_message is not None:
+                        target.write(startup_message[0])
+                        target.write(startup_message[1])
+                downstream_initialized = True
             target.write(headers)
             target.write(payload)
             target.flush()
@@ -1113,6 +1349,7 @@ class LazyDownstreamTarget:
         self.log_target = log_target
         self.process: subprocess.Popen[bytes] | None = None
         self.stdout_thread: threading.Thread | None = None
+        self.process_job = None
         self._lock = threading.Lock()
 
     def ensure_started(self) -> subprocess.Popen[bytes]:
@@ -1127,6 +1364,8 @@ class LazyDownstreamTarget:
                 stderr=subprocess.DEVNULL,
                 env=self.env,
             )
+            self.process_job = create_process_job()
+            add_process_to_job(self.process_job, self.process)
             if self.process.stdout is None:
                 raise RuntimeError("Downstream stdout pipe was not created.")
             self.stdout_thread = threading.Thread(
@@ -1176,6 +1415,9 @@ class LazyDownstreamTarget:
     def terminate(self) -> None:
         if self.process is not None and self.process.poll() is None:
             terminate_process(self.process)
+        if self.process_job is not None:
+            self.process_job.close()
+            self.process_job = None
 
     def join_stdout(self, timeout: float | None = None) -> None:
         if self.stdout_thread is not None:
@@ -1188,6 +1430,11 @@ def run_downstream(command: Sequence[str], env: Mapping[str, str], ensure_chrome
     print(f"run_downstream ensure_chrome={ensure_chrome is not None}", file=log_target)
 
     if ensure_chrome is not None:
+        metadata_command = find_chrome_devtools_mcp_metadata_command(resolved_command)
+        live_config = metadata_command is not None and upstream_config_path(metadata_command, env) is not None
+        browserless_tools = (
+            BROWSERLESS_HEAP_TOOLS if metadata_command and metadata_command.supports_since(1, 12) else frozenset()
+        )
         suppressed_response_ids = set()
         suppressed_lock = threading.Lock()
         downstream_target = LazyDownstreamTarget(
@@ -1206,9 +1453,11 @@ def run_downstream(command: Sequence[str], env: Mapping[str, str], ensure_chrome
                 ensure_chrome,
                 sys.stdout.buffer,
                 log_target,
-                make_tools_list_metadata_provider(resolved_command, env),
+                make_tools_list_metadata_provider(resolved_command, env, log_target),
                 suppressed_response_ids,
                 suppressed_lock,
+                live_config,
+                browserless_tools,
             ),
             daemon=True,
         )
@@ -1230,6 +1479,8 @@ def run_downstream(command: Sequence[str], env: Mapping[str, str], ensure_chrome
         stderr=None,
         env=dict(env),
     )
+    process_job = create_process_job()
+    add_process_to_job(process_job, downstream)
 
     suppressed_response_ids = set()
     suppressed_lock = threading.Lock()
@@ -1249,7 +1500,7 @@ def run_downstream(command: Sequence[str], env: Mapping[str, str], ensure_chrome
                 ensure_chrome,
                 sys.stdout.buffer,
                 sys.stderr,
-                make_tools_list_metadata_provider(resolved_command, env),
+                make_tools_list_metadata_provider(resolved_command, env, log_target),
                 suppressed_response_ids,
                 suppressed_lock,
             ),
@@ -1286,6 +1537,8 @@ def run_downstream(command: Sequence[str], env: Mapping[str, str], ensure_chrome
         terminate_process(downstream)
         return 130
     finally:
+        if process_job is not None:
+            process_job.close()
         stdout_thread.join(timeout=1)
 
 
@@ -1294,12 +1547,18 @@ def create_parser() -> argparse.ArgumentParser:
         description="Run a downstream Chrome DevTools MCP command with a session-local Chrome endpoint."
     )
     parser.add_argument(
+        "--connection-mode", choices=CONNECTION_MODES, default="port",
+        help="port: wrapper launches Chrome; pipe: official MCP launches Chrome (required for PWA); "
+        "attach: connect to a Chrome you already run (Chrome 144+, enable chrome://inspect/#remote-debugging).",
+    )
+    parser.add_argument(
         "--chrome-path",
         help="Path to chrome.exe. Defaults to CHROME_PATH or common Windows install paths.",
     )
     parser.add_argument(
         "--user-data-dir",
-        help="Exact profile directory to use. Overrides --profile-mode and --session-root.",
+        help="Exact profile directory to use. Overrides --profile-mode and --session-root. "
+        "In attach mode, the user data directory of the running Chrome to connect to.",
     )
     parser.add_argument(
         "--profile-mode",
@@ -1383,29 +1642,40 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         command = normalize_command(args.command)
-        port = find_free_port()
-        profile_plan = plan_user_data_dir(
-            args.user_data_dir,
-            args.profile_mode,
-            args.session_root,
-            args.source_user_data_dir,
-            args.source_profile,
-            args.include_sensitive_profile_data,
-        )
+        port = find_free_port() if args.connection_mode == "port" else 0
+        profile_plan = None
+        if args.connection_mode == "attach":
+            command = configure_attach_command(command, args)
+        else:
+            profile_plan = plan_user_data_dir(
+                args.user_data_dir,
+                args.profile_mode,
+                args.session_root,
+                args.source_user_data_dir,
+                args.source_profile,
+                args.include_sensitive_profile_data,
+            )
+        if args.connection_mode == "pipe":
+            command = configure_pipe_command(command, args, profile_plan)
     except (FileNotFoundError, NotADirectoryError, ValueError) as exc:
         parser.error(str(exc))
 
     window_mode = "headless" if args.headless else args.window_mode
-    chrome_session = ChromeSessionManager(
-        chrome_path_value=args.chrome_path,
-        port=port,
-        profile_plan=profile_plan,
-        keep_profile=args.keep_profile,
-        devtools_timeout=args.devtools_timeout,
-        headless=args.headless,
-        window_mode=window_mode,
-        extra_args=tuple(args.chrome_arg),
-    )
+    if args.connection_mode == "attach":
+        chrome_session = AttachSessionManager()
+    elif args.connection_mode == "pipe":
+        chrome_session = PipeSessionManager(profile_plan, args.keep_profile)
+    else:
+        chrome_session = ChromeSessionManager(
+            chrome_path_value=args.chrome_path,
+            port=port,
+            profile_plan=profile_plan,
+            keep_profile=args.keep_profile,
+            devtools_timeout=args.devtools_timeout,
+            headless=args.headless,
+            window_mode=window_mode,
+            extra_args=tuple(args.chrome_arg),
+        )
 
     def cleanup() -> None:
         chrome_session.cleanup()
@@ -1425,8 +1695,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.launch_mode == "eager":
             chrome_session.ensure_started()
-        env = downstream_env(os.environ, port, profile_plan.user_data_dir)
-        expanded_command = expand_downstream_command(command, port, profile_plan.user_data_dir)
+        env = downstream_env(os.environ, port, profile_plan.user_data_dir) if args.connection_mode == "port" else dict(os.environ)
+        # Attach mode has no wrapper-owned endpoint; its placeholders were rejected above.
+        expanded_command = command if profile_plan is None else expand_downstream_command(
+            command, port, profile_plan.user_data_dir)
         ensure_chrome = chrome_session.ensure_started if args.launch_mode == "lazy" else None
         return run_downstream(expanded_command, env, ensure_chrome)
     except (FileNotFoundError, NotADirectoryError, ValueError, TimeoutError) as exc:
