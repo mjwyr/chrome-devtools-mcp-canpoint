@@ -54,7 +54,10 @@ npm.cmd test --prefix npm
 ```
 
 PyPI 支持环境变量 `PYPI_TOKEN`、`UV_PUBLISH_TOKEN` 或 twine 自身凭据配置。
-npm 使用本机登录配置，并显式选择官方可写 registry。
+npm 使用令牌发布，依次读取环境变量 `NPM_TOKEN`、`NPM_TOKEN_FILE` 指向的文件、
+仓库根目录的 `令牌` 文件（已 Git 忽略，取其中 `npm_` 开头的一行）。脚本先用
+令牌执行 `npm whoami`，失效时停止；令牌只经环境变量传给 npm，临时 `.npmrc`
+位于系统临时目录且只引用 `${NPM_TOKEN}`，发布时显式选择官方可写 registry。
 密钥不得写入项目、Git、命令参数或日志。
 
 PyPI/npm 都不能覆盖已有版本。部分渠道发布成功后，应只重试尚未成功的渠道。
